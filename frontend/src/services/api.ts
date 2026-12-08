@@ -224,4 +224,64 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
+
+  getMlOverview: () =>
+    request<{
+      ready: boolean;
+      trained_cities: string[];
+      benchmark_results: {
+        horizon: string;
+        model: string;
+        rmse: number;
+        mae: number;
+        category_acc: number;
+      }[];
+      default_traffic_share: Record<string, number>;
+    }>('/api/ml/overview'),
+
+  getMlExplain: (city: string, lat: number, lon: number, day = 1) =>
+    request<{
+      city: string;
+      date: string;
+      horizon_hours: number;
+      forecast_aqi: number;
+      average_aqi: number;
+      source_mode: string;
+      is_trained_city: boolean;
+      top_factors: {
+        feature: string;
+        label: string;
+        value: number;
+        impact: number;
+        direction: 'raises AQI' | 'lowers AQI';
+      }[];
+    }>(
+      `/api/ml/explain?city=${encodeURIComponent(city)}&lat=${lat}&lon=${lon}&day=${day}`
+    ),
+
+  simulateMlAqi: (payload: {
+    city: string;
+    latitude: number;
+    longitude: number;
+    traffic_cut_pct: number;
+    day: number;
+    traffic_share?: Record<string, number>;
+  }) =>
+    request<{
+      city: string;
+      date: string;
+      source_mode: string;
+      traffic_cut_pct: number;
+      horizon_hours: number;
+      aqi_before: number;
+      aqi_after: number;
+      change: number;
+      pollutants_before: Record<string, number>;
+      pollutants_after: Record<string, number>;
+      traffic_share_assumptions: Record<string, number>;
+      disclaimer: string;
+    }>('/api/ml/simulate-aqi', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

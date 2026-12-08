@@ -13,6 +13,7 @@ from app.schemas.requests import (
     LocalReportRequest,
     LocalSearchRequest,
     LocalSimulationRequest,
+    NeuroXSimulateRequest,
     ReportExportRequest,
     TrafficEmissionsRequest,
     VoiceAssistantRequest,
@@ -24,6 +25,7 @@ from app.services.emissions import (
     simulate_what_if_policy,
 )
 from app.services.hotspots import get_hotspots_for_city
+from app.services.neurox_engine import DEFAULT_TRAFFIC_SHARE, neurox_engine
 from app.services.voice_assistant import check_rate_limit, generate_voice_assistant_reply
 from app.services.local_auth import (
     add_local_recent_search,
@@ -264,4 +266,39 @@ async def post_voice_assistant(payload: VoiceAssistantRequest, request: Request)
         lat=payload.latitude,
         lon=payload.longitude,
         context_snapshot=payload.context_snapshot,
+    )
+
+
+@router.get("/ml/overview", tags=["LightGBM & SHAP"])
+async def get_ml_overview():
+    return {
+        "ready": neurox_engine.is_ready,
+        "trained_cities": sorted(neurox_engine.cities.keys()),
+        "benchmark_results": neurox_engine.results,
+        "default_traffic_share": DEFAULT_TRAFFIC_SHARE,
+    }
+
+
+@router.get("/ml/explain", tags=["LightGBM & SHAP"])
+async def get_ml_explain(
+    city: str = Query("Kurnool", min_length=1, max_length=100),
+    lat: float = Query(15.8281, ge=-90, le=90),
+    lon: float = Query(78.0373, ge=-180, le=180),
+    day: int = Query(1, ge=1, le=3),
+):
+    is_trained = any(c.lower() == city.strip().lower() for c in neurox_engine.cities)
+    live_aq = None if is_trained else await fetch_air_quality(lat, lon, city)
+    return neurox_engine.explain_forecast(city=city, day=day, top_n=5, live_aq=live_aq)
+
+
+@router.post("/ml/simulate-aqi", tags=["LightGBM & SHAP"])
+async def post_ml_simulate_aqi(payload: NeuroXSimulateRequest):
+    is_trained = any(c.lower() == payload.city.strip().lower() for c in neurox_engine.cities)
+    live_aq = None if is_trained else await fetch_air_quality(payload.latitude, payload.longitude, payload.city)
+    return neurox_engine.simulate_traffic_cut(
+        city=payload.city,
+        traffic_cut_pct=payload.traffic_cut_pct,
+        day=payload.day,
+        custom_shares=payload.traffic_share,
+        live_aq=live_aq,
     )

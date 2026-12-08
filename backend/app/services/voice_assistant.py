@@ -9,6 +9,7 @@ from typing import Any, Deque, Dict, List, Optional
 import httpx
 
 from app.ml.forecaster import generate_forecast
+from app.services.neurox_engine import neurox_engine
 from app.services.open_meteo import fetch_air_quality, fetch_weather, search_cities
 
 # Simple sliding-window rate limiter: max 40 requests per 60 seconds per client IP
@@ -43,6 +44,98 @@ def _strip_markdown(text: str) -> str:
     cleaned = re.sub(r"[*_`#]", "", text)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
+
+
+_CATEGORY_I18N: Dict[str, Dict[str, str]] = {
+    "Good": {"te": "మంచిది (Good)", "hi": "अच्छा (Good)"},
+    "Satisfactory": {"te": "సంతృప్తికరం (Satisfactory)", "hi": "संतोषजनक (Satisfactory)"},
+    "Moderate": {"te": "మధ్యస్థం", "hi": "मध्यम"},
+    "Poor": {"te": "చెడు", "hi": "खराब"},
+    "Very Poor": {"te": "చాలా చెడు", "hi": "बहुत खराब"},
+    "Severe": {"te": "తీవ్రమైనది", "hi": "गंभीर"},
+}
+
+
+def _localize_category(category: Optional[str], lang: str) -> str:
+    cat = str(category or "Moderate")
+    if lang not in ("te", "hi"):
+        return cat
+    return _CATEGORY_I18N.get(cat, {}).get(lang, cat)
+
+
+def _localize_guidance(aqi_val: Any, lang: str) -> str:
+    try:
+        v = float(aqi_val)
+    except Exception:
+        v = 100.0
+    if lang == "te":
+        if v <= 50:
+            return "గాలి నాణ్యత బాగుంది. బయట వ్యాయామం మరియు నడకకు అనుకూలంగా ఉంది."
+        if v <= 100:
+            return "సాధారణ ప్రజలకు గాలి నాణ్యత సురక్షితంగా ఉంది. శ్వాస సమస్యలు ఉన్నవారు కొంత జాగ్రత్త వహించండి."
+        if v <= 200:
+            return "రద్దీ రోడ్ల దగ్గర ఉదయం, సాయంత్రం వేళల్లో కఠినమైన బయటి వ్యాయామాన్ని తగ్గించండి. ఆస్తమా లేదా శ్వాస ఇబ్బందులు ఉన్నవారు విశ్రాంతి తీసుకోండి."
+        if v <= 300:
+            return "బయట ఎక్కువ సేపు వ్యాయామం చేయకండి. బయటకు వెళ్లాల్సి వస్తే N95 మాస్క్ ధరించండి."
+        return "గాలి నాణ్యత ప్రమాదకరంగా ఉంది. వీలైనంత వరకు ఇంట్లోనే ఉండండి మరియు బయటి శారీరక శ్రమను పూర్తిగా నివారించండి."
+    if lang == "hi":
+        if v <= 50:
+            return "हवा साफ है। बाहर टहलने और व्यायाम करने के लिए यह सुरक्षित है।"
+        if v <= 100:
+            return "हवा सामान्य लोगों के लिए ठीक है। संवेदनशील लोगों को हल्की सावधानी रखनी चाहिए।"
+        if v <= 200:
+            return "व्यस्त सड़कों के पास सुबह और शाम के समय भारी बाहरी व्यायाम कम करें। अस्थमा या सांस की तकलीफ वाले लोग सावधानी बरतें।"
+        if v <= 300:
+            return "बाहर लंबे समय तक व्यायाम न करें। बाहर निकलते समय N95 मास्क पहनें।"
+        return "हवा बहुत खराब स्तर पर है। यथासंभव घर के अंदर रहें और बाहरी मेहनत से बचें।"
+    return ""
+
+
+_SHAP_LABEL_I18N: Dict[str, Dict[str, str]] = {
+    "AQI": {"te": "నేటి AQI", "hi": "आज का AQI"},
+    "PM2.5": {"te": "సూక్ష్మ ధూళి PM2.5", "hi": "सूक्ष्म धूल PM2.5"},
+    "PM10": {"te": "ధూళి కణాలు PM10", "hi": "धूल कण PM10"},
+    "NO2": {"te": "నైట్రోజన్ డయాక్సైడ్ NO2", "hi": "नाइट्रोजन डाइऑक्साइड NO2"},
+    "CO": {"te": "కార్బన్ మోనాక్సైడ్ CO", "hi": "कार्बन मोनोऑक्साइड CO"},
+    "SO2": {"te": "సల్ఫర్ డయాక్సైడ్ SO2", "hi": "सल्फर डाइऑक्साइड SO2"},
+    "O3": {"te": "ఓజోన్ O3", "hi": "ओज़ोन O3"},
+    "AQI_lag1": {"te": "నిన్నటి AQI", "hi": "कल का AQI"},
+    "AQI_lag2": {"te": "2 రోజుల క్రితం AQI", "hi": "2 दिन पहले का AQI"},
+    "AQI_lag3": {"te": "3 రోజుల క్రితం AQI", "hi": "3 दिन पहले का AQI"},
+    "AQI_lag7": {"te": "7 రోజుల క్రితం AQI", "hi": "7 दिन पहले का AQI"},
+    "AQI_roll7": {"te": "7-రోజుల సగటు AQI", "hi": "7-दिन का औसत AQI"},
+    "month": {"te": "నెల సీజన్", "hi": "महीने का मौसम"},
+    "dayofweek": {"te": "వారపు రోజు", "hi": "सप्ताह का दिन"},
+    "city_code": {"te": "నగర నమూనా", "hi": "शहर का पैटर्न"},
+}
+
+
+_DISCLAIMER_I18N: Dict[str, str] = {
+    "te": "ఇది సాధారణ సమాచారం మాత్రమే — వైద్య సలహా కాదు.",
+    "hi": "यह केवल सामान्य जानकारी है — चिकित्सीय सलाह नहीं।",
+    "en": "Informational guidance only — not a medical diagnosis.",
+}
+
+
+_SOURCE_I18N: Dict[str, Dict[str, str]] = {
+    "demo": {
+        "te": "డెమో నమూనా డేటా",
+        "hi": "डेमो नमूना डेटा",
+        "en": "Demo fallback data",
+    },
+    "live": {
+        "te": "Open-Meteo నమూనా అంచనా",
+        "hi": "Open-Meteo मॉडल अनुमान",
+        "en": "Open-Meteo modelled estimate",
+    },
+}
+
+
+_FOLLOWUPS_I18N: Dict[str, List[str]] = {
+    "te": ["రేపు గాలి నాణ్యత ఎలా ఉంటుంది?", "నేడు కాలుష్యానికి ప్రధాన కారణం ఏమిటి?", "PM2.5 అంటే ఏమిటి?"],
+    "hi": ["कल हवा की गुणवत्ता कैसी रहेगी?", "आज प्रदूषण का मुख्य कारण क्या है?", "PM2.5 का क्या मतलब है?"],
+    "en": ["What will tomorrow look like?", "What is driving pollution today?", "Explain PM2.5"],
+}
 
 
 def _matches_any(q: str, words: List[str]) -> bool:
@@ -316,13 +409,15 @@ async def generate_voice_assistant_reply(
     cpcb = aq.get("cpcb_aqi", {})
     us_aqi = aq.get("us_aqi_summary", {})
     tips = aq.get("health_tips", [])
-    source_tag = "Demo fallback data" if aq.get("is_demo") else "Open-Meteo modelled estimate"
+    source_tag = _SOURCE_I18N["demo" if aq.get("is_demo") else "live"][lang]
+    cat_local = _localize_category(cpcb.get("category"), lang)
+    guidance_local = _localize_guidance(cpcb.get("value"), lang) or (tips[0] if tips else "")
 
     def _pack(
         reply: str,
         data_type: str = source_tag,
         route: Optional[str] = None,
-        disclaimer: str = "Informational guidance only — not a medical diagnosis.",
+        disclaimer: Optional[str] = None,
         follow_ups: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         return {
@@ -331,8 +426,8 @@ async def generate_voice_assistant_reply(
             "language": lang,
             "data_type": data_type,
             "suggested_route": route,
-            "disclaimer": disclaimer,
-            "follow_up_prompts": follow_ups or [],
+            "disclaimer": disclaimer or _DISCLAIMER_I18N[lang],
+            "follow_up_prompts": follow_ups if follow_ups is not None else _FOLLOWUPS_I18N[lang],
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
 
@@ -340,13 +435,7 @@ async def generate_voice_assistant_reply(
     explain_metric = ctx.get("explain_metric")
     if explain_metric:
         exp = _metric_explanation(str(explain_metric), lang, aq, weather, active_city)
-        return _pack(
-            exp["reply"],
-            follow_ups=[
-                "Is the air safe for outdoor exercise?",
-                "What might tomorrow look like?",
-            ],
-        )
+        return _pack(exp["reply"])
 
     # Emergency / medical symptom safety guard
     if any(w in q for w in ["emergency", "can't breathe", "cannot breathe", "chest pain", "asthma attack", "hospital", "doctor", "medicine"]):
@@ -358,8 +447,14 @@ async def generate_voice_assistant_reply(
             reply = "If you or someone near you is having trouble breathing, chest pain, or a severe asthma flare-up, please call emergency services or visit a doctor right away. I can share air-quality updates, but I cannot give medical care."
         return _pack(
             reply,
-            data_type="Safety notice",
-            disclaimer="Not a medical service. Seek professional care for health emergencies.",
+            data_type="భద్రతా సూచన" if lang == "te" else "सुरक्षा सूचना" if lang == "hi" else "Safety notice",
+            disclaimer=(
+                "ఇది వైద్య సేవ కాదు. అత్యవసర పరిస్థితుల్లో వైద్యుడిని సంప్రదించండి."
+                if lang == "te"
+                else "यह चिकित्सा सेवा नहीं है। आपात स्थिति में डॉक्टर से संपर्क करें।"
+                if lang == "hi"
+                else "Not a medical service. Seek professional care for health emergencies."
+            ),
         )
 
     # Greetings & conversational small talk
@@ -374,24 +469,31 @@ async def generate_voice_assistant_reply(
             )
         elif "who are you" in q or "what can you do" in q:
             reply = (
-                f"I am the BreatheIQ Voice Assistant. I can check live air quality and weather for {active_city} or any other city, explain terms like PM2.5 in simple words, walk you through tomorrow's forecast, run traffic ideas, or answer everyday questions."
+                f"నేను BreatheIQ వాయిస్ సహాయకుడిని. {active_city} లేదా ఇతర నగరాల ప్రస్తుత గాలి నాణ్యత, వాతావరణం, రేపటి అంచనా మరియు ట్రాఫిక్ తగ్గింపు విధానాలను తెలుగులో వివరించగలను."
+                if lang == "te"
+                else f"मैं BreatheIQ वॉइस असिस्टेंट हूँ। मैं {active_city} या किसी भी शहर की हवा, मौसम, कल का अनुमान और ट्रैफिक नीतियों के बारे में हिंदी में जानकारी दे सकता हूँ।"
+                if lang == "hi"
+                else f"I am the BreatheIQ Voice Assistant. I can check live air quality and weather for {active_city} or any other city, explain terms like PM2.5 in simple words, walk you through tomorrow's forecast, run traffic ideas, or answer everyday questions."
             )
         elif "how are you" in q:
             reply = (
-                f"I'm doing great, thanks for asking! By the way, in {active_city} right now the air is {cpcb.get('category')} with an Indian CPCB AQI of {cpcb.get('value')}. How can I help you today?"
+                f"నేను బాగున్నాను, అడిగినందుకు ధన్యవాదాలు! ప్రస్తుతం {active_city} లో గాలి నాణ్యత {cat_local} (CPCB AQI {cpcb.get('value')}). ఈ రోజు నేను మీకు ఎలా సహాయపడగలను?"
+                if lang == "te"
+                else f"मैं बिल्कुल ठीक हूँ, पूछने के लिए धन्यवाद! अभी {active_city} में हवा की स्थिति {cat_local} है (CPCB AQI {cpcb.get('value')})। आज मैं आपकी क्या मदद कर सकता हूँ?"
+                if lang == "hi"
+                else f"I'm doing great, thanks for asking! By the way, in {active_city} right now the air is {cpcb.get('category')} with an Indian CPCB AQI of {cpcb.get('value')}. How can I help you today?"
             )
         else:
             reply = (
-                f"నమస్కారం! నేను మీ BreatheIQ వాయిస్ సహాయకుడిని. {active_city} లో ప్రస్తుత గాలి నాణ్యత AQI {cpcb.get('value')} ({cpcb.get('category')}). ఈ రోజు మీరు ఏం తెలుసుకోవాలనుకుంటున్నారు?"
+                f"నమస్కారం! నేను మీ BreatheIQ వాయిస్ సహాయకుడిని. {active_city} లో ప్రస్తుత గాలి నాణ్యత AQI {cpcb.get('value')} ({cat_local}). ఈ రోజు మీరు ఏం తెలుసుకోవాలనుకుంటున్నారు?"
                 if lang == "te"
-                else f"नमस्ते! मैं आपका BreatheIQ वॉइस असिस्टेंट हूँ। {active_city} में अभी हवा {cpcb.get('category')} है (AQI {cpcb.get('value')})। बताइए, आज मैं आपकी क्या मदद करूँ?"
+                else f"नमस्ते! मैं आपका BreatheIQ वॉइस असिस्टेंट हूँ। {active_city} में अभी हवा {cat_local} है (AQI {cpcb.get('value')})। बताइए, आज मैं आपकी क्या मदद करूँ?"
                 if lang == "hi"
                 else f"Hello! Good to talk with you. Right now in {active_city}, the air is {cpcb.get('category')} with a CPCB AQI of {cpcb.get('value')}. Would you like today's safety tips, tomorrow's outlook, or help with another question?"
             )
         return _pack(
             reply,
-            data_type="Conversational assistant",
-            follow_ups=["Is it safe to walk outside?", "What will tomorrow look like?", "How do masks help?"],
+            data_type="సంభాషణ సహాయకుడు" if lang == "te" else "संवाद सहायक" if lang == "hi" else "Conversational assistant",
         )
 
     # Safe arithmetic calculation
@@ -401,41 +503,93 @@ async def generate_voice_assistant_reply(
 
     # US AQI vs Indian CPCB comparison
     if ("us aqi" in q or "cpcb" in q) and any(w in q for w in ["difference", "compare", "why", "both", "vs", "between"]):
-        reply = (
-            f"Great question! Indian CPCB AQI and US EPA AQI use different pollutant breakpoints and category names, so their numbers are never identical. "
-            f"Right now in {active_city}, Indian CPCB AQI is {cpcb.get('value')} ({cpcb.get('category')}), while US EPA AQI is {us_aqi.get('value')} ({us_aqi.get('category')}). BreatheIQ always keeps them separate."
-        )
-        return _pack(reply, follow_ups=["What does PM2.5 mean?", "What should I do today?"])
+        if lang == "te":
+            reply = (
+                f"భారత CPCB AQI మరియు US EPA AQI వేర్వేరు కాలుష్య పరిమితులను ఉపయోగిస్తాయి కాబట్టి వాటి సంఖ్యలు వేరుగా ఉంటాయి. "
+                f"ప్రస్తుతం {active_city} లో భారత CPCB AQI {cpcb.get('value')} ({cat_local}), మరియు US EPA AQI {us_aqi.get('value')}."
+            )
+        elif lang == "hi":
+            reply = (
+                f"भारतीय CPCB AQI और US EPA AQI अलग-अलग मानकों और श्रेणियों का उपयोग करते हैं, इसलिए इनके मान अलग होते हैं। "
+                f"अभी {active_city} में भारतीय CPCB AQI {cpcb.get('value')} ({cat_local}) और US EPA AQI {us_aqi.get('value')} है।"
+            )
+        else:
+            reply = (
+                f"Great question! Indian CPCB AQI and US EPA AQI use different pollutant breakpoints and category names, so their numbers are never identical. "
+                f"Right now in {active_city}, Indian CPCB AQI is {cpcb.get('value')} ({cpcb.get('category')}), while US EPA AQI is {us_aqi.get('value')} ({us_aqi.get('category')}). BreatheIQ always keeps them separate."
+            )
+        return _pack(reply)
 
-    # Forecasts / Tomorrow / 24h / Predictions / MAE / RMSE
-    if any(w in q for w in ["forecast", "tomorrow", "predict", "next 24", "48", "72", "better or worse", "tonight", "evening", "mae", "rmse", "రేపు", "అంచనా", "कल", "पूर्वानुमान"]):
+    # Forecasts / Tomorrow / 24h / Predictions / MAE / RMSE / SHAP / Key factors
+    if any(w in q for w in ["forecast", "tomorrow", "predict", "next 24", "48", "72", "better or worse", "tonight", "evening", "mae", "rmse", "shap", "driver", "factor", "why is", "driving pollution", "రేపు", "అంచనా", "కారణం", "कल", "पूर्वानुमान", "कारण"]):
         fc = generate_forecast(aq, weather, horizon_hours=24)
         pts = fc.get("points", [])
         metrics = fc.get("metrics", {})
         first_aqi = pts[0]["cpcb_aqi"] if pts else cpcb.get("value")
         last_aqi = pts[-1]["cpcb_aqi"] if pts else cpcb.get("value")
-        trend_word = (
-            "get slightly worse"
+        trend_code = (
+            "worse"
             if last_aqi - first_aqi > 10
-            else "improve"
+            else "better"
             if first_aqi - last_aqi > 10
-            else "stay fairly steady"
+            else "steady"
         )
+        trend_word = (
+            ("కొంచెం క్షీణించవచ్చు" if trend_code == "worse" else "మెరుగుపడవచ్చు" if trend_code == "better" else "స్థిరంగా ఉండవచ్చు")
+            if lang == "te"
+            else ("थोड़ी खराब हो सकती है" if trend_code == "worse" else "बेहतर हो सकती है" if trend_code == "better" else "काफी स्थिर रह सकती है")
+            if lang == "hi"
+            else ("get slightly worse" if trend_code == "worse" else "improve" if trend_code == "better" else "stay fairly steady")
+        )
+        shap_summary = ""
+        if neurox_engine.is_ready:
+            try:
+                exp = neurox_engine.explain_forecast(active_city, day=1, top_n=2, live_aq=aq)
+                factors = exp.get("top_factors", [])
+                if factors:
+                    if lang == "te":
+                        parts = [
+                            f"{_SHAP_LABEL_I18N.get(f['feature'], {}).get('te', f['label'])} ({'+' if f['impact'] >= 0 else ''}{f['impact']} AQI)"
+                            for f in factors
+                        ]
+                        shap_summary = f" మా LightGBM +1-రోజు మోడల్ ప్రకారం AQI {exp['forecast_aqi']} ఉండవచ్చు; దీనికి ప్రధాన కారణాలు: {', '.join(parts)}."
+                    elif lang == "hi":
+                        parts = [
+                            f"{_SHAP_LABEL_I18N.get(f['feature'], {}).get('hi', f['label'])} ({'+' if f['impact'] >= 0 else ''}{f['impact']} AQI)"
+                            for f in factors
+                        ]
+                        shap_summary = f" हमारे LightGBM +1-दिन मॉडल के अनुसार AQI {exp['forecast_aqi']} रह सकता है; मुख्य कारण: {', '.join(parts)}।"
+                    else:
+                        parts = [
+                            f"{f['label']} ({'+' if f['impact'] >= 0 else ''}{f['impact']} AQI)"
+                            for f in factors
+                        ]
+                        shap_summary = (
+                            f" Our LightGBM +1-day model predicts AQI {exp['forecast_aqi']}, "
+                            f"driven mainly by {', and '.join(parts)}."
+                        )
+            except Exception:
+                shap_summary = ""
         if lang == "te":
-            reply = f"{active_city} కోసం 24-గంటల అంచనా ప్రకారం గాలి నాణ్యత {trend_word} ఉండవచ్చు (AQI {first_aqi} నుండి {last_aqi} వరకు). ఇది డెమో ML మోడల్ అంచనా మాత్రమే (MAE {metrics.get('model_mae')} µg/m³)."
+            reply = f"{active_city} కోసం 24-గంటల అంచనా ప్రకారం గాలి నాణ్యత {trend_word} (AQI {first_aqi} నుండి {last_aqi} వరకు).{shap_summary} ఇది డెమో ML మోడల్ అంచనా మాత్రమే (MAE {metrics.get('model_mae')} µg/m³)."
         elif lang == "hi":
-            reply = f"{active_city} के लिए अगले 24 घंटों में हवा लगभग {first_aqi} से {last_aqi} CPCB AQI के बीच रहने का अनुमान है। यह एक डेमो मशीन-लर्निंग अनुमान है (औसत त्रुटि MAE {metrics.get('model_mae')} µg/m³)।"
+            reply = f"{active_city} के लिए अगले 24 घंटों में हवा {trend_word} (AQI {first_aqi} से {last_aqi} के बीच)।{shap_summary} यह एक डेमो मशीन-लर्निंग अनुमान है (औसत त्रुटि MAE {metrics.get('model_mae')} µg/m³)।"
         else:
             reply = (
                 f"Looking ahead over the next 24 hours in {active_city}, our demonstration model suggests air quality may {trend_word}, "
-                f"moving from CPCB AQI {first_aqi} toward {last_aqi}. Remember that predictions have uncertainty—our test error is about {metrics.get('model_mae')} µg/m³ on sample data."
+                f"moving from CPCB AQI {first_aqi} toward {last_aqi}.{shap_summary} Remember that predictions have uncertainty—our hourly sample test error is about {metrics.get('model_mae')} µg/m³."
             )
         return _pack(
             reply,
-            data_type="Prototype ML forecast (demonstration data)",
+            data_type="నమూనా ML అంచనా" if lang == "te" else "प्रोटोटाइप ML अनुमान" if lang == "hi" else "Prototype ML forecast (demonstration data)",
             route="/predictions",
-            disclaimer="Prototype forecast trained on demonstration data, not an official regulatory forecast.",
-            follow_ups=["Open 24-Hour Predictions", "How does wind affect pollution?"],
+            disclaimer=(
+                "ఇది డెమో డేటాపై ఆధారిత అంచనా మాత్రమే, అధికారిక నియంత్రణ అంచనా కాదు."
+                if lang == "te"
+                else "यह केवल प्रदर्शन डेटा पर आधारित अनुमान है, आधिकारिक पूर्वानुमान नहीं।"
+                if lang == "hi"
+                else "Prototype forecast trained on demonstration data, not an official regulatory forecast."
+            ),
         )
 
     # What-If / Policy Simulation / Traffic Emissions
@@ -443,16 +597,26 @@ async def generate_voice_assistant_reply(
         sim = ctx.get("what_if_result")
         traf = ctx.get("traffic_result")
         if sim:
-            reply = (
-                f"In your latest What-If simulation, reducing traffic by {sim.get('traffic_reduction_percent')}% lowers estimated road tailpipe emissions "
-                f"from {sim.get('baseline_emissions_kg')} kg down to {sim.get('scenario_emissions_kg')} kg CO₂-eq. "
-                f"Keep in mind that tailpipe emission cuts don't automatically drop ambient AQI by the exact same percentage."
-            )
+            if lang == "te":
+                reply = f"మీ తాజా వాట్-ఇఫ్ సిమ్యులేషన్‌లో ట్రాఫిక్‌ను {sim.get('traffic_reduction_percent')}% తగ్గించడం వల్ల రోడ్డు ఉద్గారాలు {sim.get('baseline_emissions_kg')} kg నుండి {sim.get('scenario_emissions_kg')} kg CO₂-eq కు తగ్గాయి."
+            elif lang == "hi":
+                reply = f"आपके नवीनतम व्हाट-इफ सिमुलेशन में ट्रैफिक {sim.get('traffic_reduction_percent')}% कम करने से सड़क उत्सर्जन {sim.get('baseline_emissions_kg')} kg से घटकर {sim.get('scenario_emissions_kg')} kg CO₂-eq हो गया है।"
+            else:
+                reply = (
+                    f"In your latest What-If simulation, reducing traffic by {sim.get('traffic_reduction_percent')}% lowers estimated road tailpipe emissions "
+                    f"from {sim.get('baseline_emissions_kg')} kg down to {sim.get('scenario_emissions_kg')} kg CO₂-eq. "
+                    f"Keep in mind that tailpipe emission cuts don't automatically drop ambient AQI by the exact same percentage."
+                )
         elif traf:
-            reply = (
-                f"Your current traffic calculation estimates {traf.get('total_emissions_kg')} kg CO₂-eq using Vehicles times Distance times Emission Factor. "
-                f"You can also test a traffic reduction policy on the What-If Analysis page."
-            )
+            if lang == "te":
+                reply = f"మీ ప్రస్తుత ట్రాఫిక్ లెక్క ప్రకారం అంచనా ఉద్గారాలు {traf.get('total_emissions_kg')} kg CO₂-eq. వాట్-ఇఫ్ పేజీలో ట్రాఫిక్ తగ్గింపు విధానాలను పరీక్షించవచ్చు."
+            elif lang == "hi":
+                reply = f"आपकी वर्तमान ट्रैफिक गणना के अनुसार अनुमानित उत्सर्जन {traf.get('total_emissions_kg')} kg CO₂-eq है। आप व्हाट-इफ पेज पर ट्रैफिक कटौती का परीक्षण कर सकते हैं।"
+            else:
+                reply = (
+                    f"Your current traffic calculation estimates {traf.get('total_emissions_kg')} kg CO₂-eq using Vehicles times Distance times Emission Factor. "
+                    f"You can also test a traffic reduction policy on the What-If Analysis page."
+                )
         elif lang == "te":
             reply = "ట్రాఫిక్ ఉద్గారాల పేజీలో వాహనాల సంఖ్య, దూరం మరియు ఉద్గార కారకం ద్వారా అంచనా వేయవచ్చు. వాట్-ఇఫ్ సిమ్యులేటర్‌లో ట్రాఫిక్ తగ్గింపు విధానాలను పరీక్షించవచ్చు."
         elif lang == "hi":
@@ -465,10 +629,15 @@ async def generate_voice_assistant_reply(
         route = "/what-if" if ("what" in q or "policy" in q or "reduce" in q or sim) else "/traffic-emissions"
         return _pack(
             reply,
-            data_type="Illustrative simulation estimate",
+            data_type="అంచనా సిమ్యులేషన్" if lang == "te" else "अनुमानित सिमुलेशन" if lang == "hi" else "Illustrative simulation estimate",
             route=route,
-            disclaimer="Tailpipe emissions estimates do not directly equal ambient PM2.5 or AQI.",
-            follow_ups=["What is an emission factor?", "Does reducing traffic equal AQI drop?"],
+            disclaimer=(
+                "ట్రాఫిక్ ఉద్గారాల తగ్గింపు నేరుగా వాతావరణ AQI తగ్గింపుకు సమానం కాదు."
+                if lang == "te"
+                else "टेलपाइप उत्सर्जन में कमी सीधे परिवेशी AQI के बराबर नहीं होती।"
+                if lang == "hi"
+                else "Tailpipe emissions estimates do not directly equal ambient PM2.5 or AQI."
+            ),
         )
 
     # Specific pollutants or weather metrics
@@ -486,70 +655,90 @@ async def generate_voice_assistant_reply(
     for m_key, words in metric_triggers:
         if _matches_any(q, words):
             exp = _metric_explanation(m_key, lang, aq, weather, active_city)
-            return _pack(exp["reply"], follow_ups=["Is the air safe today?", "What should I do?"])
+            return _pack(exp["reply"])
 
     # Everyday lifestyle / outdoor / mask / plant / winter questions
-    if _matches_any(q, ["walk", "jog", "run", "exercise", "outside", "school", "children", "mask", "n95", "health", "precaution", "protect", "window", "windows", "indoor plant", "houseplant", "purifier", "ఆరోగ్యం", "स्वास्थ्य", "मास्क"]):
-        tip_line = tips[0] if tips else "Pace heavy outdoor activity if you notice breathing discomfort."
-        if "mask" in q or "n95" in q:
-            reply = (
-                f"A snug, well-fitting N95 or KN95 particulate mask filters out fine PM2.5 dust much better than cloth or surgical masks. "
-                f"In {active_city} today, CPCB AQI is {cpcb.get('value')} ({cpcb.get('category')}), so wearing one helps most if you commute in heavy traffic or are sensitive to dust."
-            )
+    if _matches_any(q, ["walk", "jog", "run", "exercise", "outside", "outdoor", "school", "children", "mask", "n95", "health", "precaution", "protect", "window", "windows", "indoor plant", "houseplant", "purifier", "ఆరోగ్యం", "వ్యాయామం", "మాస్క్", "स्वास्थ्य", "मास्क", "व्यायाम"]):
+        if "mask" in q or "n95" in q or "మాస్క్" in q or "मास्क" in q:
+            if lang == "te":
+                reply = f"బాగా సరిపోయే N95 లేదా KN95 మాస్క్ సూక్ష్మ PM2.5 ధూళిని సమర్థవంతంగా వడపోస్తుంది. నేడు {active_city} లో CPCB AQI {cpcb.get('value')} ({cat_local}) ఉంది కాబట్టి రద్దీ ట్రాఫిక్‌లో ప్రయాణించేటప్పుడు మాస్క్ ధరించడం మంచిది."
+            elif lang == "hi":
+                reply = f"अच्छी तरह फिट होने वाला N95 या KN95 मास्क सूक्ष्म PM2.5 धूल को काफी हद तक रोकता है। आज {active_city} में CPCB AQI {cpcb.get('value')} ({cat_local}) है, इसलिए भीड़भाड़ वाले ट्रैफिक में मास्क पहनना फायदेमंद है।"
+            else:
+                reply = (
+                    f"A snug, well-fitting N95 or KN95 particulate mask filters out fine PM2.5 dust much better than cloth or surgical masks. "
+                    f"In {active_city} today, CPCB AQI is {cpcb.get('value')} ({cpcb.get('category')}), so wearing one helps most if you commute in heavy traffic or are sensitive to dust."
+                )
         elif "plant" in q or "purifier" in q or "indoor" in q or "window" in q:
-            reply = (
-                f"Houseplants are great for greenery, though they remove indoor air pollution very slowly compared to opening windows during cleaner afternoon hours or using a HEPA air purifier when outdoor AQI is high. "
-                f"Today in {active_city}, outdoor AQI is {cpcb.get('value')} ({cpcb.get('category')})."
-            )
+            if lang == "te":
+                reply = f"ఇంట్లో మొక్కలు మంచివే కానీ గాలిని చాలా నెమ్మదిగా శుభ్రం చేస్తాయి; బయట గాలి బాగున్న మధ్యాహ్న వేళల్లో కిటికీలు తెరవడం లేదా కాలుష్యం ఎక్కువగా ఉన్నప్పుడు HEPA ఎయిర్ ప్యూరిఫైయర్ ఉపయోగించడం మెరుగైన మార్గం. నేడు {active_city} లో AQI {cpcb.get('value')} ({cat_local})."
+            elif lang == "hi":
+                reply = f"इनडोर पौधे घर की हवा को बहुत धीरे साफ करते हैं; साफ दोपहर के समय खिड़कियां खोलना या अधिक प्रदूषण में HEPA एयर प्यूरीफायर चलाना अधिक प्रभावी होता है। आज {active_city} में AQI {cpcb.get('value')} ({cat_local}) है।"
+            else:
+                reply = (
+                    f"Houseplants are great for greenery, though they remove indoor air pollution very slowly compared to opening windows during cleaner afternoon hours or using a HEPA air purifier when outdoor AQI is high. "
+                    f"Today in {active_city}, outdoor AQI is {cpcb.get('value')} ({cpcb.get('category')})."
+                )
         elif lang == "te":
-            reply = f"{active_city} లో ప్రస్తుత AQI {cpcb.get('value')} ({cpcb.get('category')}). సూచన: {tip_line} గమనిక: ఇది సాధారణ సమాచారం మాత్రమే, వైద్య సలహా కాదు."
+            reply = f"{active_city} లో ప్రస్తుత AQI {cpcb.get('value')} ({cat_local}). సూచన: {guidance_local} గమనిక: ఇది సాధారణ సమాచారం మాత్రమే, వైద్య సలహా కాదు."
         elif lang == "hi":
-            reply = f"{active_city} में अभी CPCB AQI {cpcb.get('value')} ({cpcb.get('category')}) है। सुझाव: {tip_line} यह केवल सामान्य जानकारी है, चिकित्सीय सलाह नहीं।"
+            reply = f"{active_city} में अभी CPCB AQI {cpcb.get('value')} ({cat_local}) है। सुझाव: {guidance_local} यह केवल सामान्य जानकारी है, चिकित्सीय सलाह नहीं।"
         else:
+            tip_line = tips[0] if tips else "Pace heavy outdoor activity if you notice breathing discomfort."
             reply = (
                 f"In {active_city}, air quality today is {cpcb.get('category')} at CPCB AQI {cpcb.get('value')}. "
                 f"My practical tip: {tip_line} As always, this is general guidance, not a medical diagnosis."
             )
-        return _pack(reply, follow_ups=["What will tomorrow look like?", "What is driving pollution today?"])
+        return _pack(reply)
 
     # Weather overall
     if _matches_any(q, ["weather", "rain", "climate", "winter", "smog", "temperature inversion", "వాతావరణం", "मौसम"]):
         if "winter" in q or "inversion" in q:
-            reply = (
-                "In winter or cool nights, cold air gets trapped near the ground beneath warmer air above—called a temperature inversion. "
-                "That acts like a lid over the city, holding smoke and vehicle exhaust close to breathing height until sunlight and wind mix the air."
-            )
+            if lang == "te":
+                reply = "శీతాకాలంలో చల్లని రాత్రుల్లో నేలకు దగ్గరగా ఉన్న చల్లని గాలిపై వెచ్చని గాలి పొర ఏర్పడుతుంది. దీనివల్ల పొగ మరియు వాహనాల కాలుష్యం భూమికి దగ్గరలోనే నిలిచిపోతాయి."
+            elif lang == "hi":
+                reply = "सर्दियों की ठंडी रातों में जमीन के पास ठंडी हवा के ऊपर गर्म हवा की परत बन जाती है, जिसे तापमान व्युत्क्रमण कहते हैं। इससे धुआं और वाहन उत्सर्जन नीचे ही फंसा रहता है।"
+            else:
+                reply = (
+                    "In winter or cool nights, cold air gets trapped near the ground beneath warmer air above—called a temperature inversion. "
+                    "That acts like a lid over the city, holding smoke and vehicle exhaust close to breathing height until sunlight and wind mix the air."
+                )
         elif lang == "te":
-            reply = f"{active_city} లో వాతావరణం: {cur_w.get('weather_summary')}, ఉష్ణోగ్రత {cur_w.get('temperature_c')}°C, తేమ {cur_w.get('humidity')}%, గాలి వేగం {cur_w.get('wind_speed_kmh')} km/h ({cur_w.get('wind_direction_cardinal')})."
+            reply = f"{active_city} లో వాతావరణం: ఉష్ణోగ్రత {cur_w.get('temperature_c')}°C, తేమ {cur_w.get('humidity')}%, గాలి వేగం {cur_w.get('wind_speed_kmh')} km/h."
         elif lang == "hi":
-            reply = f"{active_city} का मौसम: {cur_w.get('weather_summary')}, तापमान {cur_w.get('temperature_c')}°C, नमी {cur_w.get('humidity')}%, हवा की गति {cur_w.get('wind_speed_kmh')} km/h ({cur_w.get('wind_direction_cardinal')})।"
+            reply = f"{active_city} का मौसम: तापमान {cur_w.get('temperature_c')}°C, नमी {cur_w.get('humidity')}%, हवा की गति {cur_w.get('wind_speed_kmh')} km/h।"
         else:
             reply = (
                 f"Right now in {active_city}, it is {cur_w.get('weather_summary')} and {cur_w.get('temperature_c')} °C, with {cur_w.get('humidity')}% humidity "
                 f"and {cur_w.get('wind_speed_kmh')} km/h winds from the {cur_w.get('wind_direction_cardinal')}. Wind helps disperse local pollution."
             )
-        return _pack(reply, route="/dashboard", follow_ups=["Is the air safe today?", "Check tomorrow's forecast"])
+        return _pack(reply, route="/dashboard")
 
     # Navigation / Hotspots / Charts / Reports
     if _matches_any(q, ["hotspot", "hotspots", "pollution map", "where is pollution", "heatmap", "dashboard chart", "download report", "breatheiq"]):
         route = "/hotspots" if _matches_any(q, ["hotspot", "hotspots", "pollution map", "where is pollution"]) else "/reports" if "report" in q else "/about" if "breatheiq" in q else "/dashboard"
-        reply = (
-            f"You can inspect local hotspots on the Pollution Hotspots map, read charts and heatmaps on the Dashboard, or download branded PDF and CSV reports on the Reports page. "
-            f"If you'd like, tap the button below and I'll take you straight there!"
-        )
+        if lang == "te":
+            reply = "మీరు కాలుష్య హాట్‌స్పాట్‌ల మ్యాప్, డ్యాష్‌బోర్డ్ చార్ట్‌లు మరియు PDF/CSV నివేదికలను సంబంధిత పేజీలలో చూడవచ్చు."
+        elif lang == "hi":
+            reply = "आप प्रदूषण हॉटस्पॉट मैप, डैशबोर्ड चार्ट और PDF/CSV रिपोर्ट संबंधित पेज पर देख सकते हैं।"
+        else:
+            reply = (
+                f"You can inspect local hotspots on the Pollution Hotspots map, read charts and heatmaps on the Dashboard, or download branded PDF and CSV reports on the Reports page. "
+                f"If you'd like, tap the button below and I'll take you straight there!"
+            )
         return _pack(reply, route=route)
 
     # Explicit air quality / safety check
-    if target_city_meta or _matches_any(q, ["air", "aqi", "air quality", "pollution", "polluted", "air safe", "dust", "breathe", "smell", "గాలి", "హవా", "हवा", "प्रदूषण"]):
+    if target_city_meta or _matches_any(q, ["air", "aqi", "air quality", "pollution", "polluted", "air safe", "dust", "breathe", "smell", "గాలి", "హవా", "కాలుష్యం", "हवा", "प्रदूषण"]):
         if lang == "te":
             reply = (
-                f"{active_city} లో ప్రస్తుత భారత CPCB AQI {cpcb.get('value')} ({cpcb.get('category')}) గా ఉంది. "
-                f"సూక్ష్మ ధూళి PM2.5 {cur_aq.get('pm2_5')} µg/m³ మరియు గాలి వేగం {cur_w.get('wind_speed_kmh')} km/h. {cpcb.get('health_risk')}"
+                f"{active_city} లో ప్రస్తుత భారత CPCB AQI {cpcb.get('value')} ({cat_local}) గా ఉంది. "
+                f"సూక్ష్మ ధూళి PM2.5 {cur_aq.get('pm2_5')} µg/m³ మరియు గాలి వేగం {cur_w.get('wind_speed_kmh')} km/h. {guidance_local}"
             )
         elif lang == "hi":
             reply = (
-                f"{active_city} में अभी भारतीय CPCB AQI {cpcb.get('value')} ({cpcb.get('category')}) है। "
-                f"सूक्ष्म धूल PM2.5 {cur_aq.get('pm2_5')} µg/m³ और हवा की गति {cur_w.get('wind_speed_kmh')} km/h है। {cpcb.get('health_risk')}"
+                f"{active_city} में अभी भारतीय CPCB AQI {cpcb.get('value')} ({cat_local}) है। "
+                f"सूक्ष्म धूल PM2.5 {cur_aq.get('pm2_5')} µg/m³ और हवा की गति {cur_w.get('wind_speed_kmh')} km/h है। {guidance_local}"
             )
         else:
             reply = (
@@ -557,10 +746,7 @@ async def generate_voice_assistant_reply(
                 f"(US EPA AQI is separate at {us_aqi.get('value')}). Fine dust is {cur_aq.get('pm2_5')} µg/m³ and the main pollutant is {cpcb.get('dominant_pollutant')}. "
                 f"{cpcb.get('health_risk')}"
             )
-        return _pack(
-            reply,
-            follow_ups=["What should I do today?", "What will tomorrow look like?", "Explain PM2.5"],
-        )
+        return _pack(reply)
 
     # Open-ended / Any other question: Optional Gemini -> Free Wikipedia Summary -> Helpful Fallback
     gemini_reply = await _try_optional_gemini(message, lang, active_city, aq, weather)
@@ -577,11 +763,15 @@ async def generate_voice_assistant_reply(
         )
 
     # Honest conversational fallback
-    fallback = (
-        f"That's an interesting question! While I don't have a live reference article for \"{message.strip()}\", I can immediately check live air quality and weather for any city, explain pollution terms, forecast the next 24 to 72 hours, or simulate traffic policies. Want to try one of those?"
-    )
+    if lang == "te":
+        fallback = f'"{message.strip()}" గురించి నా వద్ద పూర్తి సమాచారం లేదు, కానీ {active_city} యొక్క ప్రస్తుత గాలి నాణ్యత, వాతావరణం, రేపటి అంచనా మరియు ట్రాఫిక్ విధానాల గురించి నేను తెలుగులో వెంటనే చెప్పగలను.'
+    elif lang == "hi":
+        fallback = f'"{message.strip()}" के बारे में मेरे पास सटीक लेख नहीं है, लेकिन मैं {active_city} की वर्तमान हवा, मौसम, कल का अनुमान और ट्रैफिक नीतियों की जानकारी हिंदी में तुरंत दे सकता हूँ।'
+    else:
+        fallback = (
+            f"That's an interesting question! While I don't have a live reference article for \"{message.strip()}\", I can immediately check live air quality and weather for any city, explain pollution terms, forecast the next 24 to 72 hours, or simulate traffic policies. Want to try one of those?"
+        )
     return _pack(
         fallback,
-        data_type="Conversational assistant",
-        follow_ups=[f"Is the air safe in {active_city}?", "What does PM2.5 mean?", "Check Hyderabad air quality"],
+        data_type="సంభాషణ సహాయకుడు" if lang == "te" else "संवाद सहायक" if lang == "hi" else "Conversational assistant",
     )

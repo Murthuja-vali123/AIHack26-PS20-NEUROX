@@ -193,7 +193,7 @@ def test_voice_assistant_english_telugu_hindi_and_explain_metric():
         },
     )
     assert hi_res.status_code == 200
-    assert hi_res.json()["data_type"] == "Safety notice"
+    assert hi_res.json()["data_type"] == "सुरक्षा सूचना"
 
     city_res = client.post(
         "/api/voice-assistant",
@@ -222,3 +222,57 @@ def test_voice_assistant_english_telugu_hindi_and_explain_metric():
     assert gen_res.status_code == 200
     gen_reply = gen_res.json()["reply"].lower()
     assert "light" in gen_reply or "plant" in gen_reply or "photosynthesis" in gen_reply
+
+
+def test_neurox_ml_overview_explain_and_simulate():
+    overview = client.get("/api/ml/overview")
+    assert overview.status_code == 200
+    ov = overview.json()
+    assert ov["ready"] is True
+    assert "Delhi" in ov["trained_cities"]
+    assert len(ov["benchmark_results"]) >= 6
+
+    delhi_exp = client.get("/api/ml/explain?city=Delhi&lat=28.6139&lon=77.2090&day=1")
+    assert delhi_exp.status_code == 200
+    d_json = delhi_exp.json()
+    assert d_json["is_trained_city"] is True
+    assert len(d_json["top_factors"]) > 0
+
+    kurnool_exp = client.get("/api/ml/explain?city=Kurnool&lat=15.8281&lon=78.0373&day=1")
+    assert kurnool_exp.status_code == 200
+    k_json = kurnool_exp.json()
+    assert k_json["is_trained_city"] is False
+    assert len(k_json["top_factors"]) > 0
+
+    sim_res = client.post(
+        "/api/ml/simulate-aqi",
+        json={
+            "city": "Delhi",
+            "latitude": 28.6139,
+            "longitude": 77.2090,
+            "traffic_cut_pct": 20,
+            "day": 1,
+        },
+    )
+    assert sim_res.status_code == 200
+    s_json = sim_res.json()
+    assert s_json["traffic_cut_pct"] == 20
+    assert "aqi_before" in s_json and "aqi_after" in s_json
+    assert "assumption" in s_json["disclaimer"].lower()
+
+    te_exercise = client.post(
+        "/api/voice-assistant",
+        json={
+            "message": "Is the air safe for outdoor exercise?",
+            "language": "te",
+            "city": "Hyderabad",
+            "latitude": 17.385,
+            "longitude": 78.4867,
+        },
+    )
+    assert te_exercise.status_code == 200
+    te_json = te_exercise.json()
+    assert "Reduce prolonged" not in te_json["reply"]
+    assert "సూచన:" in te_json["reply"]
+    assert "మధ్యస్థం" in te_json["reply"] or "బయటి" in te_json["reply"] or "గాలి" in te_json["reply"]
+    assert all("?" in p for p in te_json["follow_up_prompts"])

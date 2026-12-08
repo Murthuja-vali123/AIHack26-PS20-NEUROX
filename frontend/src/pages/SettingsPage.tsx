@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Accessibility,
   Bell,
@@ -56,11 +56,10 @@ export const SettingsPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const isFirstRender = useRef(true);
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const persistSettings = useCallback(async () => {
     setSaving(true);
-    setSavedMsg(null);
     setErrorMsg(null);
 
     const matched = CITY_PRESETS.find((c) => c.name === defaultCity) || CITY_PRESETS[0];
@@ -93,19 +92,56 @@ export const SettingsPage: React.FC = () => {
     } else {
       setSavedMsg(
         isGuest
-          ? 'Preferences saved to your browser for this guest session.'
-          : 'Preferences saved to your account.'
+          ? 'Auto-saved to your browser for this guest session.'
+          : 'Auto-saved to your account.'
       );
     }
+  }, [
+    defaultCity,
+    tempUnit,
+    language,
+    theme,
+    simpleView,
+    largeText,
+    highContrastFocus,
+    reducedMotion,
+    aqiAlerts,
+    dailyForecast,
+    policyUpdates,
+    thresholdAqi,
+    updateProfile,
+    setSelectedCity,
+    isGuest,
+  ]);
+
+  useEffect(() => {
+    if (isFirstRender.current) {
+      isFirstRender.current = false;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      void persistSettings();
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [persistSettings]);
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await persistSettings();
   };
 
   return (
     <form onSubmit={handleSave} className="space-y-6 max-w-3xl">
-      <div>
-        <h1 className="text-2xl font-bold text-text-primary">Settings</h1>
-        <p className="text-sm text-text-secondary mt-1">
-          Personalize your language, units, theme, Simple View, and accessibility options.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 className="text-2xl font-bold text-text-primary">Settings</h1>
+          <p className="text-sm text-text-secondary mt-1">
+            Personalize your language, units, theme, Simple View, and accessibility options. Changes save automatically.
+          </p>
+        </div>
+        <span className="text-xs font-medium text-sky-300 bg-sky-500/10 border border-sky-400/30 rounded-full px-3 py-1">
+          {saving ? 'Auto-saving...' : 'Auto-save on'}
+        </span>
       </div>
 
       {savedMsg && (

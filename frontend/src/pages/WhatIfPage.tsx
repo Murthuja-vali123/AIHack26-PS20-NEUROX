@@ -39,6 +39,65 @@ export const WhatIfPage: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const [mlCities, setMlCities] = useState<string[]>([]);
+  const [mlCity, setMlCity] = useState<string>(selectedCity.name);
+  const [mlDay, setMlDay] = useState<1 | 2 | 3>(1);
+  const [trafficCutPct, setTrafficCutPct] = useState<number>(20);
+  const [trafficShares, setTrafficShares] = useState<Record<string, number>>({
+    NO2: 0.45,
+    CO: 0.4,
+    'PM2.5': 0.25,
+    PM10: 0.2,
+  });
+  const [mlSimResult, setMlSimResult] = useState<Awaited<ReturnType<typeof api.simulateMlAqi>> | null>(null);
+  const [mlSimLoading, setMlSimLoading] = useState(false);
+  const [mlSimError, setMlSimError] = useState<string | null>(null);
+
+  const runMlSimulation = async (
+    city = mlCity,
+    cut = trafficCutPct,
+    day = mlDay,
+    shares = trafficShares
+  ) => {
+    setMlSimLoading(true);
+    setMlSimError(null);
+    try {
+      const res = await api.simulateMlAqi({
+        city,
+        latitude: selectedCity.latitude,
+        longitude: selectedCity.longitude,
+        traffic_cut_pct: cut,
+        day,
+        traffic_share: shares,
+      });
+      setMlSimResult(res);
+    } catch (err) {
+      setMlSimError(err instanceof Error ? err.message : 'LightGBM AQI simulation failed');
+    } finally {
+      setMlSimLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setMlCity(selectedCity.name);
+    void runMlSimulation(selectedCity.name, trafficCutPct, mlDay, trafficShares);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedCity.name]);
+
+  useEffect(() => {
+    api
+      .getMlOverview()
+      .then((res) => {
+        setMlCities(res.trained_cities);
+        if (res.default_traffic_share) {
+          setTrafficShares(res.default_traffic_share);
+        }
+      })
+      .catch(() => {
+        // Optional ML overview
+      });
+  }, []);
+
   const runSimulation = async (name = scenarioName, fleet = vehicles, pct = reductionPct) => {
     setLoading(true);
     setError(null);
@@ -420,6 +479,161 @@ export const WhatIfPage: React.FC = () => {
           </div>
         </Card>
       )}
+      {/* LightGBM Model-Based AQI Impact Simulator (Assumption-Driven) */}
+      <Card className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div className="flex items-center gap-2">
+              <Sliders className="h-4 w-4 text-sky-400" aria-hidden="true" />
+              <h2 className="text-base font-bold text-text-primary">
+                LightGBM Model-Based AQI Impact Simulator
+              </h2>
+              <Badge variant="accent">Assumption-Driven</Badge>
+            </div>
+            <p className="text-xs text-text-secondary mt-1">
+              Applies assumed traffic emission shares to NO₂, CO, PM2.5, and PM10 and predicts next-day AQI with the trained LightGBM model.
+            </p>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {([1, 2, 3] as const).map((d) => (
+              <button
+                key={d}
+                type="button"
+                onClick={() => {
+                  setMlDay(d);
+                  void runMlSimulation(mlCity, trafficCutPct, d, trafficShares);
+                }}
+                className={`px-2.5 py-1 rounded-full text-xs font-medium border ${
+                  mlDay === d
+                    ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                    : 'bg-bg-secondary border-border-subtle text-text-secondary'
+                }`}
+              >
+                +{d * 24}h
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+          <div className="lg:col-span-5 space-y-3">
+            <div>
+              <label htmlFor="ml-sim-city" className="block text-xs font-medium text-text-secondary mb-1">
+                City (active or trained CPCB station city)
+              </label>
+              <select
+                id="ml-sim-city"
+                value={mlCity}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setMlCity(next);
+                  void runMlSimulation(next, trafficCutPct, mlDay, trafficShares);
+                }}
+                className="w-full rounded-xl bg-bg-secondary border border-border-subtle px-3 py-2 text-xs text-text-primary"
+              >
+                {[selectedCity.name, ...mlCities.filter((c) => c !== selectedCity.name)].map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between text-xs mb-1">
+                <label htmlFor="ml-traffic-cut" className="font-medium text-text-primary">
+                  Traffic Reduction (%)
+                </label>
+                <span className="font-mono font-bold text-sky-300">{trafficCutPct}%</span>
+              </div>
+              <input
+                id="ml-traffic-cut"
+                type="range"
+                min={0}
+                max={80}
+                step={5}
+                value={trafficCutPct}
+                onChange={(e) => setTrafficCutPct(Number(e.target.value))}
+                className="w-full accent-sky-400"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-2 gap-2">
+              {Object.entries(trafficShares).map(([pol, val]) => (
+                <label key={pol} className="block text-xs">
+                  <span className="text-text-muted">{pol} traffic share</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={val}
+                    onChange={(e) =>
+                      setTrafficShares((prev) => ({
+                        ...prev,
+                        [pol]: Math.max(0, Math.min(1, Number(e.target.value) || 0)),
+                      }))
+                    }
+                    className="mt-1 w-full rounded-lg bg-bg-secondary border border-border-subtle px-2.5 py-1.5 text-xs font-mono text-text-primary"
+                  />
+                </label>
+              ))}
+            </div>
+
+            <Button
+              variant="primary"
+              onClick={() => runMlSimulation(mlCity, trafficCutPct, mlDay, trafficShares)}
+              disabled={mlSimLoading}
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              {mlSimLoading ? 'Simulating...' : 'Run LightGBM AQI Simulation'}
+            </Button>
+          </div>
+
+          <div className="lg:col-span-7 space-y-3">
+            {mlSimError && <ErrorBanner message={mlSimError} />}
+            {mlSimResult && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="rounded-xl bg-bg-secondary border border-border-subtle p-3">
+                    <span className="text-xs text-text-muted">Predicted AQI Before</span>
+                    <p className="text-2xl font-bold font-mono mt-1">{mlSimResult.aqi_before}</p>
+                  </div>
+                  <div className="rounded-xl bg-bg-secondary border border-border-subtle p-3">
+                    <span className="text-xs text-text-muted">Predicted AQI After</span>
+                    <p className="text-2xl font-bold font-mono text-healthy mt-1">{mlSimResult.aqi_after}</p>
+                  </div>
+                  <div className="rounded-xl bg-bg-secondary border border-border-subtle p-3">
+                    <span className="text-xs text-text-muted">Net AQI Change</span>
+                    <p className="text-2xl font-bold font-mono text-sky-300 mt-1">
+                      {mlSimResult.change > 0 ? `+${mlSimResult.change}` : mlSimResult.change}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  {Object.keys(mlSimResult.pollutants_before).map((pol) => (
+                    <div
+                      key={pol}
+                      className="rounded-xl bg-bg-secondary border border-border-subtle p-2.5 text-xs"
+                    >
+                      <span className="font-semibold text-text-primary">{pol}</span>
+                      <p className="font-mono text-text-secondary mt-1">
+                        {mlSimResult.pollutants_before[pol]} →{' '}
+                        <span className="text-healthy">{mlSimResult.pollutants_after[pol]}</span>
+                      </p>
+                    </div>
+                  ))}
+                </div>
+
+                <p className="text-xs text-caution leading-relaxed">
+                  <strong>Source ({mlSimResult.source_mode}):</strong> {mlSimResult.disclaimer}
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      </Card>
     </div>
   );
 };

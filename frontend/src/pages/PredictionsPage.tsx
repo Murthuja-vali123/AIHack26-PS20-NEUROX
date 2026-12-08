@@ -27,6 +27,50 @@ export const PredictionsPage: React.FC = () => {
   const [data, setData] = useState<ForecastResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [mlOverview, setMlOverview] = useState<Awaited<ReturnType<typeof api.getMlOverview>> | null>(null);
+  const [mlExplain, setMlExplain] = useState<Awaited<ReturnType<typeof api.getMlExplain>> | null>(null);
+  const [mlCity, setMlCity] = useState<string>(selectedCity.name);
+  const [mlLoading, setMlLoading] = useState(false);
+
+  const mlDay = horizon === 24 ? 1 : horizon === 48 ? 2 : 3;
+
+  useEffect(() => {
+    setMlCity(selectedCity.name);
+  }, [selectedCity.name]);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getMlOverview()
+      .then((res) => {
+        if (active) setMlOverview(res);
+      })
+      .catch(() => {
+        // Non-blocking optional ML overview
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setMlLoading(true);
+    api
+      .getMlExplain(mlCity, selectedCity.latitude, selectedCity.longitude, mlDay)
+      .then((res) => {
+        if (active) setMlExplain(res);
+      })
+      .catch(() => {
+        if (active) setMlExplain(null);
+      })
+      .finally(() => {
+        if (active) setMlLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [mlCity, selectedCity.latitude, selectedCity.longitude, mlDay]);
 
   const loadForecast = useCallback(async () => {
     setLoading(true);
@@ -309,6 +353,147 @@ export const PredictionsPage: React.FC = () => {
           <p className="text-xs text-text-muted leading-relaxed">
             <strong>Dataset:</strong> {data.metrics.dataset_label}. {data.metrics.notes}
           </p>
+        </Card>
+      )}
+
+      {/* LightGBM Multi-Day Forecast & Key Drivers (SHAP) */}
+      {mlOverview?.ready && (
+        <Card className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <div className="flex items-center gap-2">
+                <Cpu className="h-4 w-4 text-sky-400" aria-hidden="true" />
+                <h2 className="text-base font-bold text-text-primary">
+                  LightGBM Multi-Day AQI Forecast &amp; Key Drivers (SHAP)
+                </h2>
+                <Badge variant="accent">+{mlDay * 24}h Model</Badge>
+              </div>
+              <p className="text-xs text-text-secondary mt-1">
+                TreeSHAP feature contributions from trained LightGBM models ({mlExplain?.source_mode || 'Loading...'}).
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[selectedCity.name, ...mlOverview.trained_cities.filter((c) => c !== selectedCity.name)].map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setMlCity(c)}
+                  className={`px-2.5 py-1 rounded-full text-xs font-medium border transition-colors ${
+                    mlCity === c
+                      ? 'bg-sky-500/20 border-sky-400 text-sky-200'
+                      : 'bg-bg-secondary border-border-subtle text-text-secondary hover:text-text-primary'
+                  }`}
+                >
+                  {c}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {mlLoading && !mlExplain ? (
+            <LoadingSkeleton className="h-32 w-full" />
+          ) : mlExplain ? (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              <div className="lg:col-span-4 rounded-xl bg-bg-secondary border border-border-subtle p-4 space-y-2">
+                <span className="text-xs text-text-muted uppercase tracking-wider">
+                  {mlExplain.city} · +{mlExplain.horizon_hours}h Forecast
+                </span>
+                <div className="flex items-baseline gap-2">
+                  <span className="text-3xl font-bold font-mono text-text-primary">
+                    {mlExplain.forecast_aqi}
+                  </span>
+                  <span className="text-xs text-text-secondary">
+                    predicted AQI (baseline avg: {mlExplain.average_aqi})
+                  </span>
+                </div>
+                <p className="text-xs text-text-muted">
+                  Reference date: {mlExplain.date}.{' '}
+                  {mlExplain.is_trained_city
+                    ? 'Evaluated directly on CPCB station archive features.'
+                    : 'Seeded from live regional Open-Meteo conditions.'}
+                </p>
+              </div>
+
+              <div className="lg:col-span-8 space-y-2">
+                <span className="text-xs font-semibold text-text-primary">
+                  Top Factors Driving This Forecast (SHAP Impact on AQI)
+                </span>
+                <div className="space-y-2">
+                  {mlExplain.top_factors.map((f) => {
+                    const maxImpact = Math.max(
+                      ...mlExplain.top_factors.map((item) => Math.abs(item.impact)),
+                      1
+                    );
+                    const widthPct = Math.min(100, Math.round((Math.abs(f.impact) / maxImpact) * 100));
+                    const raises = f.impact >= 0;
+                    return (
+                      <div key={f.feature} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="text-text-primary font-medium">
+                            {f.label}{' '}
+                            <span className="text-text-muted font-mono">({f.value})</span>
+                          </span>
+                          <span
+                            className={`font-mono font-semibold ${
+                              raises ? 'text-amber-300' : 'text-healthy'
+                            }`}
+                          >
+                            {raises ? '+' : ''}
+                            {f.impact} AQI ({f.direction})
+                          </span>
+                        </div>
+                        <div className="h-2 w-full rounded-full bg-bg-secondary overflow-hidden">
+                          <div
+                            className={`h-full rounded-full ${raises ? 'bg-amber-400' : 'bg-healthy'}`}
+                            style={{ width: `${widthPct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : null}
+
+          {/* LightGBM vs Persistence Benchmark Table */}
+          {mlOverview.benchmark_results.length > 0 && (
+            <div className="pt-2 border-t border-border-subtle/60 space-y-2">
+              <h3 className="text-xs font-semibold text-text-primary uppercase tracking-wider">
+                Held-Out Evaluation: LightGBM vs. Persistence Baseline (models/results.csv)
+              </h3>
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-border-subtle text-text-muted">
+                      <th className="py-1.5 pr-3 font-medium">Horizon</th>
+                      <th className="py-1.5 pr-3 font-medium">Model</th>
+                      <th className="py-1.5 pr-3 font-medium">RMSE (AQI)</th>
+                      <th className="py-1.5 pr-3 font-medium">MAE (AQI)</th>
+                      <th className="py-1.5 font-medium">Category Accuracy</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border-subtle/50">
+                    {mlOverview.benchmark_results.map((row, idx) => (
+                      <tr key={idx}>
+                        <td className="py-1.5 pr-3 font-mono text-text-secondary">{row.horizon}</td>
+                        <td
+                          className={`py-1.5 pr-3 font-semibold ${
+                            row.model === 'LightGBM' ? 'text-sky-300' : 'text-text-muted'
+                          }`}
+                        >
+                          {row.model}
+                        </td>
+                        <td className="py-1.5 pr-3 font-mono">{row.rmse}</td>
+                        <td className="py-1.5 pr-3 font-mono">{row.mae}</td>
+                        <td className="py-1.5 font-mono">{(row.category_acc * 100).toFixed(1)}%</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </Card>
       )}
 

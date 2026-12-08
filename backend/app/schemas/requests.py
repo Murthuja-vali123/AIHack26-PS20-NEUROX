@@ -97,3 +97,12 @@ class VoiceAssistantRequest(BaseModel):
     latitude: float = Field(default=15.8281, ge=-90, le=90)
     longitude: float = Field(default=78.0373, ge=-180, le=180)
     context_snapshot: Optional[Dict[str, Any]] = None
+
+
+class NeuroXSimulateRequest(BaseModel):
+    city: str = Field(default="Delhi", min_length=1, max_length=100)
+    latitude: float = Field(default=28.6139, ge=-90, le=90)
+    longitude: float = Field(default=77.209, ge=-180, le=180)
+    traffic_cut_pct: float = Field(default=20.0, ge=0, le=100)
+    day: int = Field(default=1, ge=1, le=3)
+    traffic_share: Optional[Dict[str, float]] = None
