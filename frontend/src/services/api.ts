@@ -1,3 +1,4 @@
+
 import {
   AirQualityResponse,
   CityLocation,
@@ -9,12 +10,11 @@ import {
   WhatIfScenarioResult,
 } from '../types';
 
-const rawApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') || '';
-// In dev/tunnel mode, prefer same-origin `/api` proxy unless pointing explicitly to localhost
-const API_BASE =
-  import.meta.env.DEV && rawApiBase.includes('trycloudflare.com')
-    ? ''
-    : rawApiBase || (import.meta.env.DEV ? '' : 'http://localhost:8000');
+// BreatheIQ production backend — Render
+const API_BASE = (
+  import.meta.env.VITE_API_BASE_URL ||
+  'https://aihack26-ps20-neurox.onrender.com'
+).replace(/\/$/, '');
 
 async function request<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`${API_BASE}${path}`, {
@@ -31,7 +31,7 @@ async function request<T>(path: string, options?: RequestInit): Promise<T> {
       const errJson = await response.json();
       detail = errJson.detail || errJson.message || detail;
     } catch {
-      // ignore parse failure
+      // Ignore parse failure
     }
     throw new Error(detail);
   }
@@ -62,9 +62,7 @@ export const api = {
 
   getForecast: (lat: number, lon: number, city: string, horizonHours = 24) =>
     request<ForecastResponse>(
-      `/api/forecast?lat=${lat}&lon=${lon}&city=${encodeURIComponent(
-        city
-      )}&horizon_hours=${horizonHours}`
+      `/api/forecast?lat=${lat}&lon=${lon}&city=${encodeURIComponent(city)}&horizon_hours=${horizonHours}`
     ),
 
   calculateTrafficEmissions: (vehicles: VehicleInput[]) =>
@@ -185,22 +183,22 @@ export const api = {
   localAddSearch: (token: string, city_name: string, latitude: number, longitude: number) =>
     request<{ status: string }>('/api/auth/searches', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify({ city_name, latitude, longitude }),
+      headers: { Authorization: `Bearer ${token}` },
     }),
 
   localAddSimulation: (token: string, sim: Record<string, unknown>) =>
     request<import('../types').SimulationHistoryRecord>('/api/auth/simulations', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify(sim),
+      headers: { Authorization: `Bearer ${token}` },
     }),
 
   localAddReport: (token: string, report: Record<string, unknown>) =>
     request<import('../types').DownloadedReportRecord>('/api/auth/reports', {
       method: 'POST',
-      headers: { Authorization: `Bearer ${token}` },
       body: JSON.stringify(report),
+      headers: { Authorization: `Bearer ${token}` },
     }),
 
   askVoiceAssistant: (payload: {
