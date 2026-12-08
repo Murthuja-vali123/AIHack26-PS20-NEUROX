@@ -1,0 +1,28 @@
+# Dependencies & build outputs
+node_modules/
+frontend/node_modules/
+frontend/dist/
+.venv/
+backend/.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Environment files (keep secrets private)
+.env
+.env.local
+frontend/.env
+frontend/.env.local
+backend/.env
+
+# Generated artifacts & caches
+reports/*.pdf
+reports/*.csv
+!reports/.gitkeep
+datasets/*.tmp
+.DS_Store
+Thumbs.db
+backend/local_auth.db
+*.db-journal
+*.db-wal
+*.tsbuildinfo
