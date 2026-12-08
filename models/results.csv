@@ -1,7 +1,0 @@
-horizon,model,RMSE,MAE,category_acc
-+1 day (24h),Persistence,44.58,25.76,0.689
-+1 day (24h),LightGBM,36.06,23.02,0.699
-+2 day (48h),Persistence,61.95,37.09,0.582
-+2 day (48h),LightGBM,55.76,37.49,0.547
-+3 day (72h),Persistence,69.7,43.35,0.537
-+3 day (72h),LightGBM,61.72,42.58,0.522
