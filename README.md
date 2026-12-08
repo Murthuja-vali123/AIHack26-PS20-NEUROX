@@ -1,4 +1,4 @@
-# BreatheIQ
+# BreatheIQ (`AIHack26-PS20-NEUROX`)
 
 **Forecast the air, simulate the policy.**
 
